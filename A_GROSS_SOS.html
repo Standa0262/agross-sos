@@ -245,7 +245,7 @@ header{
 .form-group{margin-bottom:11px}
 .form-label{font-size:11px;font-weight:600;text-transform:uppercase;color:var(--muted);margin-bottom:4px;display:block;letter-spacing:.5px}
 .form-input{width:100%;border:1px solid var(--border);border-radius:8px;padding:10px 12px;font-family:inherit;font-size:13px;color:var(--text);background:var(--bg);outline:none}
-.form-suggestions{display:none;margin-top:6px;background:var(--surface);border:1px solid var(--border);border-radius:8px;box-shadow:var(--shadow);max-height:180px;overflow-y:auto}
+.form-suggestions{display:none;margin-top:6px;background:var(--surface);border:1px solid var(--border);border-radius:8px;box-shadow:var(--shadow);max-height:min(260px,40vh);overflow-y:auto;overscroll-behavior:contain;-webkit-overflow-scrolling:touch}
 .form-suggestions.open{display:block}
 .form-suggestion-item{padding:9px 12px;font-size:13px;color:var(--text);cursor:pointer;border-bottom:1px solid var(--border)}
 .form-suggestion-item:last-child{border-bottom:none}
@@ -969,7 +969,7 @@ header{
     <div class="chpin-msg" id="pinlogin-msg"></div>
     <div class="form-group">
       <label class="form-label">Název prodejny *</label>
-      <input class="form-input" id="pinlogin-name" placeholder="Zadejte číslo pobočky nebo název (např. 246)" autocomplete="off" oninput="onPinLoginNameInput()" onfocus="onPinLoginNameInput()">
+      <input class="form-input" id="pinlogin-name" placeholder="Zadejte číslo pobočky nebo název (např. 246)" autocomplete="off" oninput="onPinLoginNameInput()" onclick="onPinLoginNameInput()">
       <div class="form-suggestions" id="pinlogin-suggestions"></div>
     </div>
     <div class="form-group">
@@ -2610,17 +2610,23 @@ function onPinLoginNameInput(){
   // Uherský Ostroh je na serveru oficiální název družstva).
   const net = getNetworkFromURL();
   let pool = _pinLoginStores;
+  // Limit nabídky: v síťové appce se ukáže CELÝ seznam prodejen sítě (už
+  // po ťuknutí do prázdného pole, abecedně, ve scrollovatelné nabídce) -
+  // vedoucí nemusí vědět, pod jakým názvem je prodejna vedená (u Jednoty
+  // Uherský Ostroh jsou to obce + číslo pobočky, ne "Ostroh"). Mimo síť
+  // (a ve fallbacku na všechny prodejny) zůstává původních 8 návrhů.
+  let limit = 8;
   if (net) {
     const accepted = [net.name, ...(Array.isArray(net.altNames) ? net.altNames : [])]
       .map(c => (c || '').trim().toLowerCase());
     const inNetwork = pool.filter(s => accepted.includes((s.chain || '').trim().toLowerCase()));
-    if (inNetwork.length) pool = inNetwork; // fallback na vsechny, kdyby chain sedel nulakrat
+    if (inNetwork.length) { pool = inNetwork; limit = Infinity; } // fallback na vsechny, kdyby chain sedel nulakrat
   }
 
   const matches = (q
     ? pool.filter(s => stripDiacritics(s.name.toLowerCase()).includes(q))
     : pool
-  ).slice().sort((a, b) => a.name.localeCompare(b.name, 'cs')).slice(0, 8);
+  ).slice().sort((a, b) => a.name.localeCompare(b.name, 'cs')).slice(0, limit);
 
   if (!matches.length) { closePinLoginSuggestions(); return; }
 
@@ -2647,6 +2653,10 @@ function closePinLoginSuggestions(){
 // syntetické mouse eventy z dotyku na mobilu přicházejí až PO onblur, takže
 // timeout stihl nabídku smazat dřív, než se tap na položku vůbec zpracoval
 // (na PC to fungovalo, protože tam mousedown/blur běží v jiném pořadí).
+// Ze stejného důvodu se nabídka u prázdného pole otevírá na 'click' na
+// inputu, NE na 'focus': focus přijde při dotyku DŘÍV než click, otevřená
+// nabídka zvětší spodní panel, pole poskočí nahoru a click pak trefí jiný
+// prvek (nabídka se hned zavřela, nebo by se omylem vybrala prodejna).
 document.addEventListener('click', (e) => {
   const box = document.getElementById('pinlogin-suggestions');
   const input = document.getElementById('pinlogin-name');
