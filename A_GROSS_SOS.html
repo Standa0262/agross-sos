@@ -1970,9 +1970,9 @@ function confirmOrder(){
   updateOrderBar();
   save();               // objednávka je v telefonu uložená DŘÍV, než se zkusí server
   filterProducts();
-  // Sdílení (e-mail/WhatsApp) jako dosud + stav uložení na server v něm.
-  sendOrderEmail(store, items, newOrder.nc, newOrder.marze, moc, delivStr, newOrder.id);
-  syncOrderToBackend(newOrder);
+  // E-mail do A-GROSS posílá server. Okno ručního sdílení (e-mail/WhatsApp)
+  // se otevře jen, když server objednávku nepřijme nebo e-mail neodejde.
+  syncOrderToBackend(newOrder, {interactive:true});
   setTimeout(()=>switchTab('orders'),600);
 }
 
@@ -1986,8 +1986,13 @@ function confirmOrder(){
 // takže "Zkusit znovu" ani automatický pokus po startu neudělá duplikát.
 const _orderSyncInFlight = new Set();
 
-async function syncOrderToBackend(order){
+// interactive: true = právě odeslaná objednávka (prodejna čeká na výsledek)
+// - při neúspěchu nebo neodeslaném e-mailu se otevře okno ručního sdílení.
+// Automatické pokusy po startu appky okno samy neotevírají (jen stav
+// v historii objednávek).
+async function syncOrderToBackend(order, opts={}){
   if(!order || _orderSyncInFlight.has(order.id)) return;
+  const interactive = !!opts.interactive;
   _orderSyncInFlight.add(order.id);
   order.sync = 'pending';
   order.syncError = '';
@@ -2001,7 +2006,7 @@ async function syncOrderToBackend(order){
   // name+pin (stejná dvojice jako u /api/catalog/prices) - server si podle
   // nich ověří, že objednávka skutečně přichází od přihlášené prodejny, ne
   // jen od kohokoli, kdo zná veřejný STORE_APP_KEY.
-  const {sync, syncError, syncHint, ...orderData} = order;
+  const {sync, syncError, syncHint, emailSent, ...orderData} = order;
   const payload = {
     ...orderData,
     name: localStorage.getItem('ag_store_name'),
@@ -2027,11 +2032,24 @@ async function syncOrderToBackend(order){
     order.sync = 'ok';
     // Server ceny přepočítal - doplň/oprav NC a marži v historii.
     if(typeof data.nc === 'number'){ order.nc = data.nc; order.marze = data.marze; order.moc = data.moc; }
-    showToast('✓ Objednávka uložena na serveru');
+    // email_sent: server poslal e-mail do A-GROSS (teď nebo už dřív).
+    // Starší server pole nemá - pak se o e-mailu nic netvrdí.
+    if(typeof data.email_sent === 'boolean'){
+      order.emailSent = data.email_sent;
+      if(data.email_sent) order.status = 'sent';
+    }
+    if(order.emailSent === true){
+      showToast('✓ Objednávka přijata, e-mail do A-GROSS odešel');
+    } else {
+      showToast('✓ Objednávka uložena na serveru');
+      if(interactive && order.emailSent === false) shareOrder(order.id);
+    }
   } else if(res && res.status === 401 && data && data.error === 'Neplatné přihlášení prodejny'){
     // Jen odmítnutý PIN, NE {"error":"Unauthorized"} (špatný STORE_APP_KEY).
     order.sync = 'failed';
     order.syncError = 'Přihlášení prodejny už neplatí. Přihlaste se znovu, objednávka se pak odešle sama.';
+    // Okno sdílení nejdřív - přihlášení se pak nabídne po jeho zavření.
+    if(interactive) shareOrder(order.id);
     handleStorePinRejected();
   } else if(res && (res.status === 400 || res.status === 409)){
     order.sync = 'failed';
@@ -2043,6 +2061,8 @@ async function syncOrderToBackend(order){
   }
   save();
   updateOrderSyncUI(order);
+  // Server objednávku nepřijal - nabídni ruční odeslání (e-mail/WhatsApp).
+  if(interactive && order.sync === 'failed' && _shareOrderId !== order.id) shareOrder(order.id);
 }
 
 function retryOrderSync(id){
@@ -2063,6 +2083,7 @@ function retryUnsyncedOrders(){
 function orderSyncBadge(o){
   if(o.sync === 'pending') return '<span class="o-status s-pending" style="margin-left:6px">⏳ Ukládám na server…</span>';
   if(o.sync === 'failed')  return '<span class="o-status s-failed" style="margin-left:6px">⚠ Neuloženo na serveru</span>';
+  if(o.sync === 'ok' && o.emailSent === true) return '<span class="o-status s-new" style="margin-left:6px">✓ Přijato · e-mail odešel</span>';
   if(o.sync === 'ok')      return '<span class="o-status s-new" style="margin-left:6px">✓ Na serveru</span>';
   return '';
 }
@@ -2083,9 +2104,15 @@ function renderShareSyncStatus(order){
   if(order.sync === 'pending'){
     el.className = 'net-note wait';
     span.textContent = '⏳ Ukládám objednávku na server…' + (order.syncHint ? ' ' + order.syncHint : '');
+  } else if(order.sync === 'ok' && order.emailSent === false){
+    el.className = 'net-note wait';
+    span.textContent = '✓ Objednávka je uložená na serveru, ale automatický e-mail do A-GROSS neodešel. '
+      + 'Pošlete ji prosím ručně – E-mail (' + ORDER_EMAIL + '), WhatsApp nebo Kopírovat.';
   } else if(order.sync === 'ok'){
     el.className = 'net-note ok';
-    span.textContent = '✓ Objednávka je uložená na serveru A-GROSS.';
+    span.textContent = order.emailSent === true
+      ? '✓ Objednávka je přijatá a e-mail do A-GROSS odešel. Ručně už ji posílat nemusíte.'
+      : '✓ Objednávka je uložená na serveru A-GROSS.';
   } else {
     el.className = 'net-note';
     span.textContent = '⚠ Objednávku se nepodařilo uložit na server. ' + (order.syncError || '');
@@ -2282,12 +2309,6 @@ function buildOrderText(store, items, nc, marze, moc, delivStr){
   return lines.filter(x=>x!=='').join('\n');
 }
 
-function sendOrderEmail(store, items, nc, marze, moc, delivStr, orderId){
-  _shareText    = buildOrderText(store, items, nc, marze, moc, delivStr);
-  _shareSubject = 'Objednávka A-GROSS SOS – '+(store?(store.chain?store.chain+' – ':'')+store.name:'')+' – '+new Date().toLocaleDateString('cs-CZ');
-  const storeName = store?(store.chain?store.chain+' – ':'')+store.name:'prodejna';
-  openShareSheet(storeName, orderId);
-}
 
 function openShareSheet(storeName, orderId){
   document.getElementById('shareSubtitle').textContent = storeName;
@@ -2893,6 +2914,7 @@ function renderOrders(){
       <span class="o-status ${o.status==='sent'?'s-sent':'s-new'}">${o.status==='sent'?'Odesláno':'Nová'}</span>${orderSyncBadge(o)}
       ${o.hasExchange?'<span class="o-status" style="background:#FFF3E0;color:#C05000;margin-left:6px">🔄 Výměna</span>':''}
       ${o.sync==='failed'?`<div class="net-note" style="display:flex;margin-top:4px"><span>${esc(o.syncError||'Objednávku se nepodařilo uložit na server.')}</span><button class="retry-btn" onclick="retryOrderSync(${o.id})">Zkusit znovu</button></div>`:''}
+      ${o.sync==='ok'&&o.emailSent===false?`<div class="net-note wait" style="display:flex;margin-top:4px"><span>Objednávka je na serveru, ale e-mail do A-GROSS neodešel. Pošlete ji prosím ručně na ${esc(ORDER_EMAIL)}.</span><button class="retry-btn" onclick="shareOrder(${o.id})">Odeslat ručně</button></div>`:''}
       ${o.delivery?`<div class="o-delivery">📅 ${o.delivery}</div>`:''}
       <div class="o-totals">
         <div class="o-total">NC: <strong>${ncKnown?fmt(o.nc):'dopočítá server'}</strong></div>
@@ -2913,7 +2935,8 @@ function shareOrder(id){
   const o=orders.find(x=>x.id===id);if(!o)return;
   const store=stores.find(s=>s.id===o.storeId);
   _shareText    = buildOrderText(store, o.items.map(i=>({...i})), o.nc, o.marze, o.moc, o.delivery||'–');
-  _shareSubject = 'Objednávka A-GROSS SOS – '+o.storeName+' – '+new Date(o.date).toLocaleDateString('cs-CZ');
+  // Stejný tvar předmětu jako e-mail ze serveru (číslo objednávky na začátku).
+  _shareSubject = 'Objednávka č. '+o.id+' – '+o.storeName;
   openShareSheet(o.storeName, o.id);
 }
 

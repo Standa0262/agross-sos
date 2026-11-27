@@ -18,7 +18,10 @@ Autentizace (hlavička Authorization: Bearer <klíč>):
 
 API Endpoints:
     POST /api/db/init – Vytvoří databázové tabulky (pokud neexistují) [admin]
-    POST /api/orders/sync – Příjem offline objednávek (ukládá do DB) [store]
+    POST /api/orders/sync – Příjem offline objednávek (ukládá do DB, pošle
+        e-mail přes Brevo, v odpovědi email_sent true/false) [store]
+    POST /api/orders/<id>/resend-email – Znovu poslat e-mail objednávky [admin]
+    POST /api/admin/test-email – Zkušební e-mail na ORDER_MAIL_TO [admin]
     GET /api/orders – Objednávky (filtr store_id, from_date, to_date, network) [admin]
     POST /api/stores/sync – Uložení/aktualizace prodejny [store]
     GET /api/stores – Všechny prodejny, včetně PII [admin]
@@ -39,12 +42,16 @@ import re
 import sys
 import traceback
 import hmac
+import html
+import socket
 import time
+import urllib.error
+import urllib.request
 import smtplib
 from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
 from functools import wraps
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from collections import defaultdict
 import psycopg2
 from psycopg2.extras import RealDictCursor, Json
@@ -407,6 +414,10 @@ def load_orders():
             'delivery': r['delivery'],
             'status': r['status'],
             'hasExchange': r['has_exchange'],
+            # Stav e-mailu do A-GROSS (NULL = objednávka z doby před e-maily).
+            'emailStatus': r.get('email_status'),
+            'emailSentAt': r['email_sent_at'].isoformat() if r.get('email_sent_at') else None,
+            'createdAt': r['created_at'].isoformat() if r.get('created_at') else None,
         }
         for r in rows
     ]
@@ -467,6 +478,8 @@ def db_init():
                     created_at TIMESTAMPTZ DEFAULT now()
                 )
             ''')
+            # Stav e-mailu objednávky (viz deliver_order_email).
+            cur.execute(ORDER_EMAIL_COLUMNS_SQL)
             cur.execute('''
                 CREATE TABLE IF NOT EXISTS sos_exchanges (
                     id SERIAL PRIMARY KEY,
@@ -497,6 +510,387 @@ def db_init():
 
     except Exception as e:
         return jsonify({'error': str(e)}), 500
+
+# ═════════════════════════════════════════════════════════════════════
+# E-MAIL OBJEDNÁVEK (Brevo, transakční API v3 přes HTTPS)
+# ═════════════════════════════════════════════════════════════════════
+# Bezplatný Render blokuje odchozí SMTP porty, proto se e-mail posílá přes
+# HTTPS API. Konfigurace VÝHRADNĚ z env proměnných (Render → Environment):
+#   MAIL_API_KEY    – API klíč Brevo (tajné; NIKDY se neloguje, neposílá
+#                     v odpovědi API ani neukládá do DB)
+#   MAIL_FROM       – ověřený odesílatel, např. sos@mail.a-gross.eu
+#   MAIL_FROM_NAME  – jméno odesílatele, např. A-GROSS SOS
+#   MAIL_REPLY_TO   – adresa pro odpovědi, např. litvin@a-gross.cz
+#   ORDER_MAIL_TO   – příjemci oddělení čárkou
+#
+# Ochrana proti dvojitému e-mailu: orders.email_status
+#   'pending' (čeká) → 'sending' (atomicky zabráno jedním požadavkem) →
+#   'sent' / 'failed'. NULL = objednávka z doby před e-maily (neřeší se).
+# Odesílá jen ten, komu UPDATE ... WHERE email_status IN ('pending','failed')
+# vrátí řádek - dva současné požadavky tak pošlou nejvýš jeden e-mail.
+
+BREVO_SEND_URL = 'https://api.brevo.com/v3/smtp/email'
+MAIL_TIMEOUT_SECONDS = 8
+ADMIN_PANEL_URL = 'https://standa0262.github.io/agross-sos/AGROSS_SOS_ADMIN.html'
+_SAFE_CODE_RE = re.compile(r'^[A-Za-z0-9_.-]{1,40}$')
+_email_columns_ready = False
+
+
+def _mail_config():
+    """Konfigurace e-mailu z prostředí - čte se až při odeslání (změna v
+    Renderu se projeví bez úpravy kódu)."""
+    return {
+        'api_key': (os.environ.get('MAIL_API_KEY') or '').strip(),
+        'from': (os.environ.get('MAIL_FROM') or '').strip(),
+        'from_name': (os.environ.get('MAIL_FROM_NAME') or 'A-GROSS SOS').strip(),
+        'reply_to': (os.environ.get('MAIL_REPLY_TO') or '').strip(),
+        'to': [a.strip() for a in (os.environ.get('ORDER_MAIL_TO') or '').split(',') if a.strip()],
+    }
+
+
+def _mail_missing_config(cfg):
+    """Názvy chybějících proměnných (jen NÁZVY, nikdy hodnoty)."""
+    missing = []
+    if not cfg['api_key']:
+        missing.append('MAIL_API_KEY')
+    if not cfg['from']:
+        missing.append('MAIL_FROM')
+    if not cfg['to']:
+        missing.append('ORDER_MAIL_TO')
+    return missing
+
+
+def _mail_log(msg):
+    print(msg, flush=True)
+
+
+def send_brevo_email(subject, html_body, text_body, log_ref):
+    """
+    Pošle e-mail přes Brevo (POST /v3/smtp/email), synchronně s časovým
+    limitem MAIL_TIMEOUT_SECONDS. Vrací (ok, message_id, reason), kde reason
+    je krátký bezpečný kód ('not_configured', 'timeout', 'http_401_unauthorized',
+    ...) - nikdy neobsahuje klíč ani text odpovědi Brevo.
+    """
+    cfg = _mail_config()
+    missing = _mail_missing_config(cfg)
+    if missing:
+        _mail_log(f'E-mail {log_ref} neodeslán: není nastaveno {", ".join(missing)}')
+        return False, None, 'not_configured'
+
+    payload = {
+        'sender': {'name': cfg['from_name'], 'email': cfg['from']},
+        'to': [{'email': a} for a in cfg['to']],
+        'subject': subject,
+        'htmlContent': html_body,
+        'textContent': text_body,
+        'tags': ['objednavka'],
+    }
+    if cfg['reply_to']:
+        payload['replyTo'] = {'email': cfg['reply_to']}
+
+    req = urllib.request.Request(
+        BREVO_SEND_URL,
+        data=json.dumps(payload).encode('utf-8'),
+        method='POST',
+        headers={
+            'api-key': cfg['api_key'],
+            'Content-Type': 'application/json',
+            'Accept': 'application/json',
+        },
+    )
+    status, body = None, b''
+    try:
+        with urllib.request.urlopen(req, timeout=MAIL_TIMEOUT_SECONDS) as resp:
+            status = resp.status
+            body = resp.read(4096)
+    except urllib.error.HTTPError as http_err:
+        status = http_err.code
+        try:
+            body = http_err.read(4096)
+        except Exception:
+            body = b''
+    except Exception as net_err:
+        # Jen typ výjimky - text může obsahovat detaily požadavku.
+        timeout = isinstance(net_err, (socket.timeout, TimeoutError)) or \
+            isinstance(getattr(net_err, 'reason', None), (socket.timeout, TimeoutError))
+        reason = 'timeout' if timeout else 'network'
+        _mail_log(f'E-mail {log_ref} selhal: {reason} ({type(net_err).__name__})')
+        return False, None, reason
+
+    try:
+        data = json.loads(body.decode('utf-8')) if body else {}
+    except Exception:
+        data = {}
+    if not isinstance(data, dict):
+        data = {}
+
+    if status in (200, 201, 202):
+        message_id = data.get('messageId')
+        message_id = str(message_id)[:200] if message_id else None
+        _mail_log(f'E-mail {log_ref} odeslán (HTTP {status}, messageId {message_id})')
+        return True, message_id, 'sent'
+
+    code = data.get('code')
+    code = code if isinstance(code, str) and _SAFE_CODE_RE.match(code) else ''
+    _mail_log(f'E-mail {log_ref} selhal: HTTP {status}{" " + code if code else ""}')
+    return False, None, f'http_{status}' + (f'_{code}' if code else '')
+
+
+def _kc(value):
+    """1681.2 -> '1 681,20 Kč' (nezlomitelné mezery)."""
+    try:
+        v = float(value or 0)
+    except (TypeError, ValueError):
+        v = 0.0
+    return f'{v:,.2f}'.replace(',', ' ').replace('.', ',') + ' Kč'
+
+
+def _qty_str(qty):
+    try:
+        q = float(qty or 0)
+    except (TypeError, ValueError):
+        return '0'
+    return str(int(q)) if q == int(q) else f'{q:g}'.replace('.', ',')
+
+
+def _clean_text(value, limit=200):
+    """Text od klienta do e-mailu: bez řídicích znaků, zkrácený."""
+    s = '' if value is None else str(value)
+    s = ''.join(ch if ch >= ' ' else ' ' for ch in s).strip()
+    return s[:limit]
+
+
+def _to_prague_time(dt):
+    """UTC -> středoevropský čas (letní čas EU: poslední neděle v březnu
+    až poslední neděle v říjnu, 01:00 UTC). Bez závislosti na tzdata."""
+    utc = dt.astimezone(timezone.utc)
+
+    def last_sunday(month):
+        d = datetime(utc.year, month, 31, 1, 0, tzinfo=timezone.utc)
+        return d - timedelta(days=(d.weekday() + 1) % 7)
+
+    summer = last_sunday(3) <= utc < last_sunday(10)
+    return utc.astimezone(timezone(timedelta(hours=2 if summer else 1)))
+
+
+def _format_order_date(value):
+    """ISO datum objednávky -> '27. 11. 2026 10:03' (pražský čas)."""
+    dt = None
+    if isinstance(value, datetime):
+        dt = value
+    elif isinstance(value, str) and value:
+        try:
+            dt = datetime.fromisoformat(value.replace('Z', '+00:00'))
+        except ValueError:
+            dt = None
+    if dt is None:
+        dt = datetime.now(timezone.utc)
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    dt = _to_prague_time(dt)
+    return f'{dt.day}. {dt.month}. {dt.year} {dt.hour:02d}:{dt.minute:02d}'
+
+
+def build_order_email(order, store, test=False):
+    """
+    Sestaví (předmět, HTML, text) e-mailu objednávky.
+
+    order = řádek tabulky orders (id, store_id, store_name, date, items, nc,
+    marze, moc, delivery, has_exchange); ceny v items jsou už serverově
+    přepočtené. store = řádek stores (id, name, chain, address) nebo None.
+    ZÁMĚRNĚ bez osobních údajů (vedoucí, telefon, e-mail prodejny, PIN) -
+    ty jsou v admin panelu. Vše, co pochází od klienta, se v HTML escapuje.
+    """
+    order_id = _clean_text(order.get('id'), 60)
+    store_name = _clean_text(order.get('store_name') or (store or {}).get('name') or '?', 200)
+    address = _clean_text((store or {}).get('address'), 200)
+    store_ref = _clean_text((store or {}).get('id') or order.get('store_id'), 60)
+    chain = (store or {}).get('chain')
+    packaging = 'celofán' if get_packaging_for_chain(chain) == 'celofan' else 'krabička'
+    date_str = _format_order_date(order.get('date'))
+    delivery = _clean_text(order.get('delivery'), 80) or '–'
+    exchange = 'ano' if order.get('has_exchange') else 'ne'
+
+    rows = []
+    total_qty = 0.0
+    for it in (order.get('items') or []):
+        if not isinstance(it, dict):
+            continue
+        kod = _clean_text(it.get('kod'), 30)
+        nazev = _clean_text(it.get('nazev') or kod, 120)
+        try:
+            qty = float(it.get('qty') or 0)
+        except (TypeError, ValueError):
+            qty = 0.0
+        unit_nc = float(it.get('nc') or 0)
+        unit_moc = float(it.get('moc') or 0)
+        total_qty += qty
+        rows.append((kod, nazev, qty, unit_nc, unit_nc * qty, unit_moc))
+
+    nc = float(order.get('nc') or 0)
+    marze = float(order.get('marze') or 0)
+    moc = float(order.get('moc') or 0)
+    marze_pct = f'{(marze / moc * 100):.1f}'.replace('.', ',') if moc > 0 else '0'
+
+    prefix = '[TEST] ' if test else ''
+    subject = _clean_text(f'{prefix}Objednávka č. {order_id} – {store_name}', 250)
+
+    e = html.escape
+    td = 'padding:6px 8px;border:1px solid #ddd;'
+    tdr = td + 'text-align:right;white-space:nowrap;'
+    th = 'padding:6px 8px;border:1px solid #ccc;background:#f3efe7;text-align:left;'
+    thr = th + 'text-align:right;'
+    item_rows = ''.join(
+        f'<tr><td style="{td}white-space:nowrap">{e(kod)}</td><td style="{td}">{e(nazev)}</td>'
+        f'<td style="{tdr}">{_qty_str(qty)}</td><td style="{tdr}">{_kc(unc)}</td>'
+        f'<td style="{tdr}">{_kc(lnc)}</td><td style="{tdr}">{_kc(umoc)}</td></tr>'
+        for kod, nazev, qty, unc, lnc, umoc in rows
+    )
+    test_banner = ('<p style="background:#fff3cd;padding:8px 10px;border-radius:6px">'
+                   '<strong>ZKUŠEBNÍ E-MAIL</strong> – nejde o skutečnou objednávku.</p>') if test else ''
+    html_body = f'''<!doctype html><html><body style="font-family:Arial,Helvetica,sans-serif;font-size:14px;color:#222">
+{test_banner}<h2 style="margin:0 0 6px;font-size:18px">Objednávka A-GROSS SOS č. {e(order_id)}</h2>
+<p style="margin:0 0 4px">{e(date_str)} · <strong>{e(store_name)}</strong>{f' (ID {e(store_ref)})' if store_ref else ''}</p>
+{f'<p style="margin:0 0 4px">Adresa: {e(address)}</p>' if address else ''}
+<p style="margin:0 0 12px">Dodání: <strong>{e(delivery)}</strong> · Výměna ležáků: {exchange}</p>
+<table style="border-collapse:collapse;font-size:13px">
+<tr><th style="{th}">Kód</th><th style="{th}">Název</th><th style="{thr}">Ks</th><th style="{thr}">NC/ks</th><th style="{thr}">NC celkem</th><th style="{thr}">MOC/ks</th></tr>
+{item_rows}
+<tr><td style="{td}"></td><td style="{td}"><strong>Celkem</strong></td><td style="{tdr}"><strong>{_qty_str(total_qty)}</strong></td><td style="{td}"></td><td style="{tdr}"><strong>{_kc(nc)}</strong></td><td style="{td}"></td></tr>
+</table>
+<p style="margin:12px 0 4px">MOC celkem (vč. DPH): <strong>{_kc(moc)}</strong> · Marže prodejny: {_kc(marze)} ({marze_pct} %)</p>
+<p style="margin:0 0 4px;color:#666">Ceny přepočítal server podle ceníku sítě (balení: {packaging}).</p>
+<p style="margin:0 0 4px">Detail v adminu: <a href="{ADMIN_PANEL_URL}">{ADMIN_PANEL_URL}</a></p>
+<p style="margin:14px 0 0;color:#888;font-size:12px">Odesláno automaticky z A-GROSS SOS.</p>
+</body></html>'''
+
+    lines = []
+    if test:
+        lines += ['ZKUŠEBNÍ E-MAIL – nejde o skutečnou objednávku.', '']
+    lines += [
+        f'Objednávka A-GROSS SOS č. {order_id}',
+        f'{date_str} · {store_name}' + (f' (ID {store_ref})' if store_ref else ''),
+    ]
+    if address:
+        lines.append(f'Adresa: {address}')
+    lines += [f'Dodání: {delivery} · Výměna ležáků: {exchange}', '']
+    for kod, nazev, qty, unc, lnc, umoc in rows:
+        lines.append(f'{kod}  {nazev}')
+        lines.append(f'    {_qty_str(qty)} ks × {_kc(unc)} = {_kc(lnc)}   (MOC/ks {_kc(umoc)})')
+    lines += [
+        '',
+        f'Celkem: {_qty_str(total_qty)} ks · NC {_kc(nc)}',
+        f'MOC celkem (vč. DPH): {_kc(moc)} · Marže prodejny: {_kc(marze)} ({marze_pct} %)',
+        f'Ceny přepočítal server podle ceníku sítě (balení: {packaging}).',
+        f'Detail v adminu: {ADMIN_PANEL_URL}',
+        '',
+        'Odesláno automaticky z A-GROSS SOS.',
+    ]
+    text_body = '\n'.join(lines).replace(' ', ' ')
+    return subject, html_body, text_body
+
+
+ORDER_EMAIL_COLUMNS_SQL = (
+    'ALTER TABLE orders '
+    'ADD COLUMN IF NOT EXISTS email_status TEXT, '
+    'ADD COLUMN IF NOT EXISTS email_sent_at TIMESTAMPTZ, '
+    'ADD COLUMN IF NOT EXISTS email_message_id TEXT'
+)
+
+
+def ensure_order_email_columns():
+    """Doplní e-mailové sloupce do orders (jednou za běh procesu) - aby
+    nasazení nového kódu fungovalo i bez ručního /api/db/init."""
+    global _email_columns_ready
+    if _email_columns_ready:
+        return
+    conn = get_db()
+    try:
+        cur = conn.cursor()
+        cur.execute(ORDER_EMAIL_COLUMNS_SQL)
+        conn.commit()
+        cur.close()
+    finally:
+        conn.close()
+    _email_columns_ready = True
+
+
+def deliver_order_email(order_id, admin_resend=False):
+    """
+    Pošle e-mail k uložené objednávce, pokud ještě neodešel. Vrací jeden
+    z výsledků: 'sent' (odeslán teď), 'already_sent', 'failed',
+    'not_configured', 'in_progress', 'not_found', 'legacy' (stará
+    objednávka bez email_status - automaticky se neposílá).
+
+    admin_resend=True (tlačítko v adminu) zabere i objednávku ve stavu
+    'sending' (zaseknutou) nebo NULL (stará objednávka); 'sent' nikdy.
+    """
+    cfg = _mail_config()
+    configured = not _mail_missing_config(cfg)
+    conn = get_db()
+    try:
+        cur = conn.cursor()
+        row = None
+        if configured:
+            if admin_resend:
+                cur.execute("""
+                    UPDATE orders SET email_status = 'sending'
+                    WHERE id = %s AND (email_status IS NULL OR email_status <> 'sent')
+                    RETURNING *
+                """, (order_id,))
+            else:
+                cur.execute("""
+                    UPDATE orders SET email_status = 'sending'
+                    WHERE id = %s AND email_status IN ('pending', 'failed')
+                    RETURNING *
+                """, (order_id,))
+            row = cur.fetchone()
+            conn.commit()
+        if row is None:
+            cur.execute('SELECT email_status FROM orders WHERE id = %s', (order_id,))
+            st = cur.fetchone()
+            cur.close()
+            if not st:
+                return 'not_found'
+            if st['email_status'] == 'sent':
+                return 'already_sent'
+            if not configured:
+                _mail_log(f'E-mail objednávky {order_id} neodeslán: není nastaveno '
+                          f'{", ".join(_mail_missing_config(cfg))}')
+                return 'not_configured'
+            if st['email_status'] is None:
+                return 'legacy'
+            return 'in_progress' if st['email_status'] == 'sending' else 'failed'
+        cur.execute('SELECT id, name, chain, address FROM stores WHERE id = %s', (row['store_id'],))
+        store = cur.fetchone()
+        cur.close()
+    finally:
+        conn.close()
+
+    ok, message_id = False, None
+    try:
+        subject, html_body, text_body = build_order_email(row, store)
+        ok, message_id, _ = send_brevo_email(subject, html_body, text_body, f'objednávky {order_id}')
+    except Exception as build_err:
+        _mail_log(f'E-mail objednávky {order_id} selhal: {type(build_err).__name__}')
+        ok = False
+
+    conn = get_db()
+    try:
+        cur = conn.cursor()
+        if ok:
+            cur.execute("""
+                UPDATE orders SET email_status = 'sent', email_sent_at = NOW(), email_message_id = %s
+                WHERE id = %s
+            """, (message_id, order_id))
+        else:
+            cur.execute("UPDATE orders SET email_status = 'failed' WHERE id = %s", (order_id,))
+        conn.commit()
+        cur.close()
+    finally:
+        conn.close()
+    return 'sent' if ok else 'failed'
+
 
 @app.route('/api/orders/sync', methods=['POST'])
 @require_store_key
@@ -591,12 +985,13 @@ def sync_order():
         # Proto ON CONFLICT DO NOTHING místo dřívějšího DO UPDATE - opakované
         # odeslání nesmí přepsat objednávku, kterou už admin mezitím
         # zpracoval (status apod.). Stejné id od JINÉ prodejny = 409.
+        ensure_order_email_columns()
         conn = get_db()
         try:
             cur = conn.cursor()
             cur.execute('''
-                INSERT INTO orders (id, store_id, store_name, date, items, nc, marze, moc, delivery, status, has_exchange)
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                INSERT INTO orders (id, store_id, store_name, date, items, nc, marze, moc, delivery, status, has_exchange, email_status)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'pending')
                 ON CONFLICT (id) DO NOTHING
                 RETURNING id
             ''', (
@@ -624,6 +1019,16 @@ def sync_order():
         finally:
             conn.close()
 
+        # E-mail do A-GROSS (synchronně, max. MAIL_TIMEOUT_SECONDS). Objednávka
+        # je už uložená - chyba e-mailu ji nesmí shodit, appka při
+        # email_sent: false nabídne ruční odeslání. Opakované odeslání téže
+        # objednávky e-mail znovu nepošle (jen po předchozím selhání).
+        try:
+            email_result = deliver_order_email(order_id)
+        except Exception:
+            _mail_log(f'E-mail objednávky {order_id} selhal: {type(sys.exc_info()[1]).__name__}')
+            email_result = 'failed'
+
         # nc/marze/moc = serverový přepočet - appka si jimi doplní historii
         # (objednávka mohla odejít bez načtených nákupních cen).
         return jsonify({
@@ -634,10 +1039,62 @@ def sync_order():
             'nc': nc,
             'marze': marze,
             'moc': moc,
+            'email_sent': email_result in ('sent', 'already_sent'),
         }), 201
 
     except Exception:
         return internal_error('orders/sync')
+
+@app.route('/api/orders/<order_id>/resend-email', methods=['POST'])
+@require_admin_key
+def resend_order_email(order_id):
+    """Admin: znovu poslat e-mail objednávky, který neodešel (nebo se
+    zasekl). Už odeslaný e-mail se znovu neposílá."""
+    try:
+        ensure_order_email_columns()
+        result = deliver_order_email(order_id, admin_resend=True)
+        if result == 'not_found':
+            return jsonify({'success': False, 'error': 'Objednávka nenalezena'}), 404
+        return jsonify({
+            'success': True,
+            'email_sent': result in ('sent', 'already_sent'),
+            'alreadySent': result == 'already_sent',
+            'result': result,
+        }), 200
+    except Exception:
+        return internal_error('orders/resend-email')
+
+
+@app.route('/api/admin/test-email', methods=['POST'])
+@require_admin_key
+def admin_test_email():
+    """Admin: zkušební e-mail na ORDER_MAIL_TO (předmět začíná [TEST]).
+    Nezakládá objednávku ani nic nemění v DB."""
+    try:
+        sample_items = []
+        for kod, qty in (('S276921', 2), ('S80415', 1)):
+            price = PRICE_TABLE[kod]
+            sample_items.append({'kod': kod, 'nazev': f'Zkušební položka {kod}', 'qty': qty,
+                                 'nc': price['ncKrabicka'], 'moc': price['moc']})
+        nc = round(sum(i['nc'] * i['qty'] for i in sample_items), 2)
+        moc = round(sum(i['moc'] * i['qty'] for i in sample_items), 2)
+        order = {
+            'id': 'TEST-' + datetime.now().strftime('%Y%m%d%H%M%S'),
+            'store_id': 'test',
+            'store_name': 'TEST – zkušební prodejna',
+            'date': datetime.now(timezone.utc).isoformat(),
+            'items': sample_items,
+            'nc': nc, 'marze': round(moc - nc, 2), 'moc': moc,
+            'delivery': 'Ihned / do 24 hodin',
+            'has_exchange': False,
+        }
+        store = {'id': 'test', 'name': 'zkušební prodejna', 'chain': None, 'address': 'Testovací 1, Olomouc'}
+        subject, html_body, text_body = build_order_email(order, store, test=True)
+        ok, message_id, reason = send_brevo_email(subject, html_body, text_body, 'zkušební')
+        return jsonify({'email_sent': ok, 'messageId': message_id, 'result': reason}), 200
+    except Exception:
+        return internal_error('admin/test-email')
+
 
 @app.route('/api/orders', methods=['GET'])
 @require_admin_key

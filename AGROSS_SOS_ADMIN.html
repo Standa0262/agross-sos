@@ -87,6 +87,9 @@ header{background:var(--dark);color:#fff;padding:12px 20px;display:flex;align-it
 .oc-status{display:inline-block;padding:2px 8px;border-radius:20px;font-size:10px;font-weight:600;margin-bottom:6px}
 .s-new{background:var(--ok-light);color:var(--ok)}
 .s-sent{background:#FFF3E0;color:#C05000}
+.s-mailfail{background:#FDECEA;color:#B3261E;border:1px solid #F5B7B1}
+.mail-retry-btn{margin-left:6px;margin-bottom:6px;padding:3px 10px;border-radius:14px;border:1px solid #B3261E;background:#fff;color:#B3261E;font-size:11px;font-weight:600;cursor:pointer;font-family:inherit}
+.mail-retry-btn:disabled{opacity:.6;cursor:default}
 .oc-totals{display:flex;gap:14px;flex-wrap:wrap;font-size:12px}
 .oc-items{margin-top:8px;border-top:1px solid var(--border);padding-top:8px;display:none}
 .oc-items.open{display:block}
@@ -581,6 +584,8 @@ function renderOrders(){
       </div>
       <span class="oc-status ${o.status==='sent'?'s-sent':'s-new'}">${o.status==='sent'?'Odesláno':'Nová'}</span>
       ${o.hasExchange?'<span class="oc-status" style="background:#FFF3E0;color:#C05000;margin-left:6px">🔄 Výměna</span>':''}
+      ${emailProblem(o)?`<span class="oc-status s-mailfail" style="margin-left:6px">✉ E-mail neodešel</span>
+        <button class="mail-retry-btn" data-id="${esc(o.id)}" onclick="resendOrderEmail(this.dataset.id, this)">Odeslat e-mail znovu</button>`:''}
       <div class="oc-totals">
         <span>NC: <strong>${fmt(o.nc||0)}</strong></span>
         <span>MOC: <strong>${fmt(o.moc||0)}</strong></span>
@@ -592,6 +597,39 @@ function renderOrders(){
       </div>`:''}
     </div>`;
   }).join('');
+}
+
+// E-mail objednávky do A-GROSS: 'failed', nebo 'pending'/'sending' déle
+// než 5 minut (např. chybí MAIL_API_KEY nebo se proces zasekl).
+// null = objednávka z doby před e-maily ze serveru - neoznačuje se.
+function emailProblem(o){
+  if(o.emailStatus === 'failed') return true;
+  if(o.emailStatus === 'pending' || o.emailStatus === 'sending'){
+    const t = Date.parse(o.createdAt || o.date);
+    return !isNaN(t) && Date.now() - t > 5*60*1000;
+  }
+  return false;
+}
+
+async function resendOrderEmail(id, btn){
+  if(btn){ btn.disabled = true; btn.textContent = 'Odesílám…'; }
+  try {
+    const res = await fetch(API+'/api/orders/'+encodeURIComponent(id)+'/resend-email',
+                            {method:'POST', headers:authHeaders()});
+    if(handleAuthError(res)) return;
+    const d = await res.json().catch(()=>({}));
+    if(res.ok && d.email_sent){
+      showToast(d.alreadySent ? '✓ E-mail už byl odeslán dříve' : '✓ E-mail odeslán');
+      const o = allOrders.find(x => String(x.id) === String(id));
+      if(o) o.emailStatus = 'sent';
+      renderOrders();
+      return;
+    }
+    showToast('⚠ E-mail se nepodařilo odeslat' + (d.result ? ' ('+d.result+')' : ''));
+  } catch(e){
+    showToast('⚠ Backend nedostupný');
+  }
+  if(btn){ btn.disabled = false; btn.textContent = 'Odeslat e-mail znovu'; }
 }
 
 function toggleItems(btn){

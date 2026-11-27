@@ -76,6 +76,12 @@ class FakeCursor:
             else:
                 self.db.orders[params[0]] = params
                 self.result = {'id': params[0]}
+        elif sql.startswith('ALTER TABLE orders ADD COLUMN IF NOT EXISTS email_status'):
+            self.result = None
+        elif sql.startswith('SELECT email_status FROM orders WHERE id = %s'):
+            # E-mail tady není nakonfigurovaný (viz fixture db) - zůstává
+            # 'pending'; e-mail testuje tests/test_order_email.py.
+            self.result = {'email_status': 'pending'} if params[0] in self.db.orders else None
         elif sql.startswith('SELECT store_id FROM orders WHERE id = %s'):
             row = self.db.orders.get(params[0])
             self.result = {'store_id': row[1]} if row else None
@@ -95,6 +101,8 @@ def db(monkeypatch):
     fake.add(50, NAME, '9711')
     monkeypatch.setattr(ba, 'get_db', fake.connect)
     monkeypatch.setattr(ba, 'STORE_APP_KEY', STORE_KEY)
+    for var in ('MAIL_API_KEY', 'MAIL_FROM', 'ORDER_MAIL_TO'):
+        monkeypatch.delenv(var, raising=False)
     ba._rate_limit_attempts.clear()
     ba._name_failed_attempts.clear()
     monkeypatch.setattr(ba, '_rate_limit_last_prune', 0.0)
