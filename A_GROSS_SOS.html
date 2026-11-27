@@ -2042,7 +2042,9 @@ async function syncOrderToBackend(order, opts={}){
       showToast('✓ Objednávka přijata, e-mail do A-GROSS odešel');
     } else {
       showToast('✓ Objednávka uložena na serveru');
-      if(interactive && order.emailSent === false) shareOrder(order.id);
+      // Neodešel e-mail, nebo starší server (bez email_sent - třeba během
+      // nasazení) - prodejna pošle objednávku ručně jako dřív.
+      if(interactive) shareOrder(order.id);
     }
   } else if(res && res.status === 401 && data && data.error === 'Neplatné přihlášení prodejny'){
     // Jen odmítnutý PIN, NE {"error":"Unauthorized"} (špatný STORE_APP_KEY).
