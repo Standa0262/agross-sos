@@ -23,6 +23,7 @@ class FakeDB:
 
     def __init__(self):
         self.regs = {}  # id -> {name, pin, approved}
+        self.orders = {}  # id -> parametry INSERTu (ON CONFLICT DO UPDATE = přepis)
         self.executed = []
 
     def add(self, reg_id, name, pin, approved=True):
@@ -68,6 +69,16 @@ class FakeCursor:
                                 if r['name'] == name and r['pin'] == pin and r['approved']), None)
         elif sql.startswith('SELECT * FROM stores'):
             self.result = None
+        elif sql.startswith('INSERT INTO orders'):
+            # ON CONFLICT (id) DO NOTHING RETURNING id
+            if params[0] in self.db.orders:
+                self.result = None
+            else:
+                self.db.orders[params[0]] = params
+                self.result = {'id': params[0]}
+        elif sql.startswith('SELECT store_id FROM orders WHERE id = %s'):
+            row = self.db.orders.get(params[0])
+            self.result = {'store_id': row[1]} if row else None
         else:
             raise AssertionError(f'Neočekávaný SQL příkaz v testu: {sql}')
 
@@ -241,6 +252,89 @@ def test_limit_podle_jmena_scita_verify_ceny_objednavky_i_change_pin(client, db)
         assert res.get_json() == {'error': 'Neplatné přihlášení prodejny'}
         change(client, '0000', '2468', ip=f'10.5.0.{i}')
     assert verify(client, '9711', ip='10.6.0.1').status_code == 429
+
+
+def test_uspesne_pokusy_limit_jmeno_ip_nespotrebuji(client, db):
+    # Dřív se do limitu (jméno, IP) počítal každý požadavek - přihlášení,
+    # pár otevření appky (ceny) a objednávka za 5 minut skončily 429.
+    auth = {'Authorization': 'Bearer ' + STORE_KEY}
+    for i in range(10):
+        assert verify(client, '9711').get_json()['success'] is True
+        res = client.post('/api/catalog/prices', json={'name': NAME, 'pin': '9711'},
+                          headers={'X-Forwarded-For': '10.0.0.1'})
+        assert res.status_code == 200
+        res = client.post('/api/orders/sync',
+                          json={'name': NAME, 'pin': '9711', 'id': f'ORD-{i}', 'storeId': 's1',
+                                'items': [{'kod': 'S276921', 'qty': 2}]},
+                          headers={**auth, 'X-Forwarded-For': '10.0.0.1'})
+        assert res.status_code == 201
+    assert len(db.orders) == 10
+    assert not ba._rate_limit_attempts
+    assert not ba._name_failed_attempts
+
+
+def test_4_neuspechy_pak_uspechy_projdou_a_5_neuspech_zablokuje(client, db):
+    for _ in range(4):
+        assert verify(client, '0000').get_json()['success'] is False
+    for _ in range(10):
+        assert verify(client, '9711').get_json()['success'] is True
+    assert verify(client, '0000').get_json()['success'] is False   # 5. neúspěch
+    assert verify(client, '9711').status_code == 429
+    # jiná IP má vlastní limit (jméno+IP) - do limitu podle jména je daleko
+    assert verify(client, '9711', ip='10.0.0.2').get_json()['success'] is True
+
+
+def test_limit_jmeno_ip_vyprsi_po_5_minutach(client, db, monkeypatch):
+    now = [1_000_000.0]
+    monkeypatch.setattr(ba.time, 'time', lambda: now[0])
+    for _ in range(5):
+        verify(client, '0000')
+    assert verify(client, '9711').status_code == 429
+    now[0] += ba.RATE_LIMIT_WINDOW_SECONDS + 1
+    assert verify(client, '9711').get_json()['success'] is True
+
+
+AUTH_HDR = {'Authorization': 'Bearer ' + STORE_KEY}
+
+
+def test_objednavka_bez_nc_server_ceny_dopocita_a_vrati(client, db):
+    # appka bez načtených NC posílá nc: null / bez nc vůbec
+    body = {'name': NAME, 'pin': '9711', 'id': 1700000000001, 'storeId': 's1',
+            'nc': None, 'marze': None, 'moc': 191.8,
+            'items': [{'kod': 'S276921', 'qty': 2, 'nc': None}]}
+    res = client.post('/api/orders/sync', json=body, headers=AUTH_HDR)
+    assert res.status_code == 201
+    data = res.get_json()
+    assert data['success'] is True and data['duplicate'] is False
+    assert (data['nc'], data['marze'], data['moc']) == (78.88, 112.92, 191.8)
+    assert db.orders['1700000000001'][5] == 78.88
+
+
+def test_opakovane_odeslani_stejne_objednavky_neduplikuje_ani_neprepise(client, db):
+    body = {'name': NAME, 'pin': '9711', 'id': 1700000000000, 'storeId': 's1',
+            'items': [{'kod': 'S276921', 'qty': 1}]}
+    first = client.post('/api/orders/sync', json=body, headers=AUTH_HDR)
+    assert first.status_code == 201 and first.get_json()['duplicate'] is False
+    # "Zkusit znovu" - jiný obsah se stejným id původní objednávku nepřepíše
+    retry = {**body, 'items': [{'kod': 'S276921', 'qty': 99}]}
+    for _ in range(2):
+        res = client.post('/api/orders/sync', json=retry, headers=AUTH_HDR)
+        assert res.status_code == 201
+        assert res.get_json()['orderId'] == '1700000000000'
+        assert res.get_json()['duplicate'] is True
+    assert list(db.orders) == ['1700000000000']
+    assert db.orders['1700000000000'][5] == 39.44  # pořád 1 ks z prvního odeslání
+
+
+def test_stejne_id_od_jine_prodejny_vraci_409(client, db):
+    db.add(60, 'Jiná prodejna', '4821')
+    body = {'name': NAME, 'pin': '9711', 'id': 1700000000002, 'storeId': 's1',
+            'items': [{'kod': 'S276921', 'qty': 1}]}
+    assert client.post('/api/orders/sync', json=body, headers=AUTH_HDR).status_code == 201
+    other = {**body, 'name': 'Jiná prodejna', 'pin': '4821', 'storeId': 's2'}
+    res = client.post('/api/orders/sync', json=other, headers=AUTH_HDR)
+    assert res.status_code == 409
+    assert db.orders['1700000000002'][1] == 's1'
 
 
 def test_uspesne_pokusy_limit_podle_jmena_nespotrebuji(client, db):

@@ -31,7 +31,7 @@ API Endpoints:
         PIN, stejné ověření a rate limit jako verify) [public]
 """
 
-from flask import Flask, request, jsonify
+from flask import Flask, request, jsonify, has_request_context
 from flask_cors import CORS
 import json
 import os
@@ -241,9 +241,13 @@ def require_store_key(f):
 # časem běžela na více instancích, je potřeba přejít na sdílené úložiště
 # (Redis, nebo tabulka v Postgresu).
 #
-# Sdílí ji /api/registrations/verify i /api/catalog/prices - obě ověřují
-# stejnou dvojici name+pin, takže mají sdílet i limit pokusů.
-_rate_limit_attempts = defaultdict(list)  # (name, ip) -> [timestamp, ...]
+# Sdílí ji /api/registrations/verify, /api/catalog/prices, /api/orders/sync
+# i /api/registrations/change-pin - všechny ověřují stejnou dvojici name+pin,
+# takže mají sdílet i limit pokusů. Počítají se jen NEÚSPĚŠNÉ pokusy (špatný
+# PIN, viz record_failed_attempt) - dřív se počítal každý požadavek, takže
+# přihlášení + pár otevření appky + objednávka za 5 minut skončily 429
+# a objednávka se na server vůbec neuložila.
+_rate_limit_attempts = defaultdict(list)  # (name, ip) -> [timestamp neúspěchu, ...]
 RATE_LIMIT_MAX_ATTEMPTS = 5
 RATE_LIMIT_WINDOW_SECONDS = 300  # 5 minut
 
@@ -263,44 +267,53 @@ _rate_limit_last_prune = 0.0
 
 
 def _client_ip():
+    if not has_request_context():
+        return ''
     forwarded = request.headers.get('X-Forwarded-For', '')
     if forwarded:
         return forwarded.split(',')[0].strip()
     return request.remote_addr or ''
 
 
+def _over_limit(store, key, window, max_attempts, now):
+    attempts = store.get(key)  # .get, ne [] - kontrola nemá zakládat klíče
+    if not attempts:
+        return False
+    attempts[:] = [t for t in attempts if now - t < window]
+    return len(attempts) >= max_attempts
+
+
 def check_rate_limit(name):
     """
-    Zaznamená pokus o ověření pro (name, IP) volajícího a vrátí True, pokud
-    je v posledních RATE_LIMIT_WINDOW_SECONDS pod limitem RATE_LIMIT_MAX_ATTEMPTS
-    pokusů (požadavek je povolen). Vrátí False, pokud byl limit překročen -
-    volající by měl odpovědět 429 a pokus dál neověřovat.
+    Vrátí True, pokud se smí ověřit jméno+PIN (požadavek je povolen), nebo
+    False, pokud byl limit překročen - volající by měl odpovědět 429 a pokus
+    dál neověřovat. Sama NIC nezaznamenává; neúspěchy zapisuje
+    record_failed_attempt().
 
-    Navíc vrátí False, pokud má jméno (bez ohledu na IP) v poslední hodině
-    NAME_FAIL_MAX_ATTEMPTS a víc neúspěšných pokusů (record_failed_attempt).
+    False vrátí, když má:
+      - dvojice (jméno, IP) v posledních RATE_LIMIT_WINDOW_SECONDS
+        RATE_LIMIT_MAX_ATTEMPTS a víc neúspěšných pokusů, nebo
+      - samotné jméno (bez ohledu na IP) v poslední hodině
+        NAME_FAIL_MAX_ATTEMPTS a víc neúspěšných pokusů.
     """
     now = time.time()
     _prune_rate_limits(now)
     name_key = (name or '').strip().lower()
-
-    failures = _name_failed_attempts.get(name_key)
-    if failures:
-        failures[:] = [t for t in failures if now - t < NAME_FAIL_WINDOW_SECONDS]
-        if len(failures) >= NAME_FAIL_MAX_ATTEMPTS:
-            return False
-
-    key = (name_key, _client_ip())
-    attempts = _rate_limit_attempts[key]
-    attempts[:] = [t for t in attempts if now - t < RATE_LIMIT_WINDOW_SECONDS]
-    if len(attempts) >= RATE_LIMIT_MAX_ATTEMPTS:
+    if _over_limit(_name_failed_attempts, name_key,
+                   NAME_FAIL_WINDOW_SECONDS, NAME_FAIL_MAX_ATTEMPTS, now):
         return False
-    attempts.append(now)
+    if _over_limit(_rate_limit_attempts, (name_key, _client_ip()),
+                   RATE_LIMIT_WINDOW_SECONDS, RATE_LIMIT_MAX_ATTEMPTS, now):
+        return False
     return True
 
 
 def record_failed_attempt(name):
-    """Zaznamená neúspěšné ověření jméno+PIN pro limit podle samotného jména."""
-    _name_failed_attempts[(name or '').strip().lower()].append(time.time())
+    """Zaznamená neúspěšné ověření jméno+PIN do obou limitů (jméno+IP i jméno)."""
+    now = time.time()
+    name_key = (name or '').strip().lower()
+    _name_failed_attempts[name_key].append(now)
+    _rate_limit_attempts[(name_key, _client_ip())].append(now)
 
 
 INTERNAL_ERROR_MESSAGE = 'Interní chyba serveru, zkuste to prosím později.'
@@ -573,23 +586,19 @@ def sync_order():
 
         order_id = str(order.get('id') or f"ORD-{int(datetime.now().timestamp()*1000)}")
 
+        # Idempotence: appka posílá objednávku znovu se STEJNÝM id ("Zkusit
+        # znovu", automatický pokus po startu, když minule nedostala odpověď).
+        # Proto ON CONFLICT DO NOTHING místo dřívějšího DO UPDATE - opakované
+        # odeslání nesmí přepsat objednávku, kterou už admin mezitím
+        # zpracoval (status apod.). Stejné id od JINÉ prodejny = 409.
         conn = get_db()
         try:
             cur = conn.cursor()
             cur.execute('''
                 INSERT INTO orders (id, store_id, store_name, date, items, nc, marze, moc, delivery, status, has_exchange)
                 VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-                ON CONFLICT (id) DO UPDATE SET
-                    store_id = EXCLUDED.store_id,
-                    store_name = EXCLUDED.store_name,
-                    date = EXCLUDED.date,
-                    items = EXCLUDED.items,
-                    nc = EXCLUDED.nc,
-                    marze = EXCLUDED.marze,
-                    moc = EXCLUDED.moc,
-                    delivery = EXCLUDED.delivery,
-                    status = EXCLUDED.status,
-                    has_exchange = EXCLUDED.has_exchange
+                ON CONFLICT (id) DO NOTHING
+                RETURNING id
             ''', (
                 order_id,
                 store_id,
@@ -603,15 +612,28 @@ def sync_order():
                 order.get('status', 'new'),
                 bool(order.get('hasExchange', False)),
             ))
+            inserted = cur.fetchone() is not None
+            if not inserted:
+                cur.execute('SELECT store_id FROM orders WHERE id = %s', (order_id,))
+                existing = cur.fetchone()
+                if not existing or str(existing['store_id']) != str(store_id):
+                    cur.close()
+                    return jsonify({'error': 'Objednávka s tímto číslem už existuje u jiné prodejny.'}), 409
             conn.commit()
             cur.close()
         finally:
             conn.close()
 
+        # nc/marze/moc = serverový přepočet - appka si jimi doplní historii
+        # (objednávka mohla odejít bez načtených nákupních cen).
         return jsonify({
             'success': True,
-            'message': 'Objednávka přijata',
-            'orderId': order_id
+            'message': 'Objednávka přijata' if inserted else 'Objednávka už byla přijata dříve',
+            'orderId': order_id,
+            'duplicate': not inserted,
+            'nc': nc,
+            'marze': marze,
+            'moc': moc,
         }), 201
 
     except Exception:
