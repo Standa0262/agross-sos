@@ -1138,6 +1138,21 @@ def get_orders():
     except Exception as e:
         return jsonify({'error': str(e)}), 500
 
+def resolve_sync_chain(existing_chain, payload):
+    """
+    Jakou síť (stores.chain) uložit při POST /api/stores/sync.
+    existing_chain - hodnota v DB (None = prodejna ještě neexistuje).
+    Neprázdná uložená síť se tudy NIKDY nepřepíše (bez výjimek) - jinak by
+    ji přepsal formulář s neaktuální / prázdnou hodnotou (stalo se
+    u jednotaostroh-013). Síť mění jen admin přes /api/stores/update.
+    """
+    if (existing_chain or '').strip():
+        return existing_chain
+    if 'chain' not in payload:
+        return existing_chain
+    return payload.get('chain')
+
+
 @app.route('/api/stores/sync', methods=['POST'])
 @require_store_key
 def sync_store():
@@ -1159,6 +1174,11 @@ def sync_store():
         "hoursWeekend": "8:00–12:00",
         "note": "Dodávat v úterý"
     }
+
+    Ochrana sítě (stores.chain): u EXISTUJÍCÍ prodejny se neprázdný chain
+    nikdy nepřepíše - ani prázdným, ani jiným, ani když ho klient vůbec
+    nepošle. Formulář "Upravit prodejnu" chain neposílá; síť mění jen admin
+    přes /api/stores/update. Nová prodejna se založí s chain z požadavku.
     """
     try:
         store = request.json
@@ -1169,6 +1189,9 @@ def sync_store():
         conn = get_db()
         try:
             cur = conn.cursor()
+            cur.execute('SELECT chain FROM stores WHERE id = %s FOR UPDATE', (str(store.get('id')),))
+            existing = cur.fetchone()
+            chain = resolve_sync_chain(existing['chain'] if existing else None, store)
             cur.execute('''
                 INSERT INTO stores (id, name, chain, manager, phone, address, ico, dic, email, hours_week, hours_weekend, note)
                 VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
@@ -1187,7 +1210,7 @@ def sync_store():
             ''', (
                 str(store.get('id')),
                 store.get('name'),
-                store.get('chain'),
+                chain,
                 store.get('manager'),
                 store.get('phone'),
                 store.get('address'),

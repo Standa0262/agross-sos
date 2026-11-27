@@ -2398,6 +2398,7 @@ function openAddStore(){
   document.getElementById('storeModalTitle').textContent='Přidat prodejnu';
   ['name','manager','phone','address','ico','dic','email','hw','hwe','note'].forEach(f=>document.getElementById('f-'+f).value='');
   document.getElementById('f-chain').value='';
+  document.getElementById('f-chain').disabled = false; // editStore() ho zamyká
   if (window._lockedChain) {
     const chainSelect = document.getElementById('f-chain');
     // Zkontroluj jestli síť je v seznamu, pokud ne přidej ji
@@ -2420,7 +2421,17 @@ function editStore(id){
   editStoreId=id;
   document.getElementById('storeModalTitle').textContent='Upravit prodejnu';
   document.getElementById('f-name').value=s.name||'';
-  document.getElementById('f-chain').value=s.chain||'';
+  // Řetězec jen zobrazit (zamčený) - hodnota ze serveru nemusí být mezi
+  // pevnými volbami (např. oficiální název družstva), select by se jinak
+  // tiše vyprázdnil. Ukládá se bez chain (viz saveStore).
+  const chainSelect = document.getElementById('f-chain');
+  if (s.chain && !Array.from(chainSelect.options).some(o => o.value === s.chain)) {
+    const opt = document.createElement('option');
+    opt.value = s.chain; opt.textContent = s.chain;
+    chainSelect.appendChild(opt);
+  }
+  chainSelect.value = s.chain || '';
+  chainSelect.disabled = true;
   document.getElementById('f-manager').value=s.manager||'';
   document.getElementById('f-phone').value=s.phone||'';
   document.getElementById('f-address').value=s.address||'';
@@ -2892,11 +2903,21 @@ async function saveStore(){
     city: cityVal,
     population: 0};
   if(editStoreId){
+    // Síť (chain) se při úpravě NEMĚNÍ ani lokálně, ani na serveru - pole
+    // Řetězec je v "Upravit prodejnu" jen pro čtení (viz editStore) a
+    // server by neprázdnou síť stejně nepřepsal (resolve_sync_chain).
+    // Síť opravuje admin (/api/stores/update).
+    delete data.chain;
     const i=stores.findIndex(s=>s.id===editStoreId);
     if(i>=0)stores[i]={...stores[i],...data};
   } else stores.push({...data,id:Date.now().toString()});
   save(); closeStoreModal(); renderStores(); populateStoreSelect(); showToast('✓ Prodejna uložena');
-  syncStoreToBackend(editStoreId ? stores.find(s=>s.id===editStoreId) : stores[stores.length-1]);
+  if (editStoreId) {
+    const { chain, ...withoutChain } = stores.find(s=>s.id===editStoreId) || {};
+    syncStoreToBackend(withoutChain);
+  } else {
+    syncStoreToBackend(stores[stores.length-1]);
+  }
 }
 
 function deleteStore(id){
