@@ -564,12 +564,37 @@ def _mail_log(msg):
     print(msg, flush=True)
 
 
+BREVO_ERROR_LOG_MAX = 300
+_BREVO_KEY_RE = re.compile(r'x(?:keysib|smtpsib)-[A-Za-z0-9-]+')
+
+
+def _brevo_error_text(body, data, api_key):
+    """
+    Zkrácený text chyby z odpovědi Brevo pro log (max BREVO_ERROR_LOG_MAX
+    znaků). Bere jen tělo odpovědi - nikdy hlavičky požadavku ani odpovědi.
+    API klíč se z textu vymaže DŘÍV, než se zkracuje, i kdyby ho Brevo
+    v odpovědi zopakovalo (např. "Key not found: ...").
+    """
+    msg = data.get('message') if isinstance(data, dict) else None
+    if isinstance(msg, str) and msg.strip():
+        text = msg
+    else:
+        text = (body or b'').decode('utf-8', 'replace')
+    if api_key:
+        text = text.replace(api_key, '***')
+    text = _BREVO_KEY_RE.sub('***', text)
+    text = re.sub(r'\s+', ' ', re.sub(r'[\x00-\x1f\x7f]', ' ', text)).strip()
+    return text[:BREVO_ERROR_LOG_MAX]
+
+
 def send_brevo_email(subject, html_body, text_body, log_ref):
     """
     Pošle e-mail přes Brevo (POST /v3/smtp/email), synchronně s časovým
     limitem MAIL_TIMEOUT_SECONDS. Vrací (ok, message_id, reason), kde reason
     je krátký bezpečný kód ('not_configured', 'timeout', 'http_401_unauthorized',
-    ...) - nikdy neobsahuje klíč ani text odpovědi Brevo.
+    ...) - nikdy neobsahuje klíč ani text odpovědi Brevo. Do LOGU (ne do
+    odpovědi API) jde při chybě i zkrácený text z těla odpovědi Brevo,
+    bez klíče (viz _brevo_error_text).
     """
     cfg = _mail_config()
     missing = _mail_missing_config(cfg)
@@ -632,7 +657,9 @@ def send_brevo_email(subject, html_body, text_body, log_ref):
 
     code = data.get('code')
     code = code if isinstance(code, str) and _SAFE_CODE_RE.match(code) else ''
-    _mail_log(f'E-mail {log_ref} selhal: HTTP {status}{" " + code if code else ""}')
+    detail = _brevo_error_text(body, data, cfg['api_key'])
+    _mail_log(f'E-mail {log_ref} selhal: HTTP {status}{" " + code if code else ""}'
+              + (f' - {detail}' if detail else ''))
     return False, None, f'http_{status}' + (f'_{code}' if code else '')
 
 
@@ -2077,9 +2104,17 @@ def delete_registration(reg_id):
 def health_check():
     return jsonify({'status': 'ok', 'timestamp': datetime.now().isoformat()}), 200
 
+def _deployed_commit():
+    """Prvních 7 znaků nasazeného commitu (Render nastavuje RENDER_GIT_COMMIT),
+    jen hex znaky; mimo Render None."""
+    sha = re.sub(r'[^0-9a-fA-F]', '', os.environ.get('RENDER_GIT_COMMIT') or '')[:7]
+    return sha or None
+
+
 @app.route('/api/health', methods=['GET'])
 def api_health_check():
-    return jsonify({'status': 'ok', 'timestamp': datetime.now().isoformat()}), 200
+    return jsonify({'status': 'ok', 'timestamp': datetime.now().isoformat(),
+                    'commit': _deployed_commit()}), 200
 
 # ═════════════════════════════════════════════════════════════════════
 # MAIN

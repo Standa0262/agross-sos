@@ -35,7 +35,8 @@ ADMIN_AUTH = {'Authorization': 'Bearer ' + ADMIN_KEY}
 class FakeBrevo:
     def __init__(self):
         self.requests = []      # [{'headers': {...}, 'body': {...}}]
-        self.mode = 'ok'        # ok | unauthorized | slow | error500
+        self.mode = 'ok'        # ok | unauthorized | slow | error500 | custom
+        self.custom = None      # pro 'custom': (status, tělo v bytes, hlavičky odpovědi)
         self.counter = 0
         fake = self
 
@@ -48,7 +49,15 @@ class FakeBrevo:
                                       'body': body})
                 if fake.mode == 'slow':
                     time.sleep(1.5)
-                if fake.mode == 'unauthorized':
+                if fake.mode == 'custom':
+                    status, raw, headers = fake.custom
+                    self.send_response(status)
+                    for k, v in headers.items():
+                        self.send_header(k, v)
+                    self.send_header('Content-Length', str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+                elif fake.mode == 'unauthorized':
                     self._reply(401, {'code': 'unauthorized', 'message': 'Key not found: ' + MAIL_KEY})
                 elif fake.mode == 'error500':
                     self._reply(500, {'code': 'internal_error', 'message': 'boom'})
@@ -318,8 +327,9 @@ def test_brevo_401_email_failed_klic_neni_v_logu_ani_odpovedi(client, db, brevo,
     assert MAIL_KEY not in res.get_data(as_text=True)
     assert db.orders['1795770101075']['email_status'] == 'failed'
     log = capsys.readouterr().out
-    assert 'E-mail objednávky 1795770101075 selhal: HTTP 401 unauthorized' in log
-    assert 'Key not found' not in log  # text odpovědi Brevo se neloguje
+    # zkrácený text chyby Brevo v logu je, ale klíč z něj je vymazaný
+    assert 'E-mail objednávky 1795770101075 selhal: HTTP 401 unauthorized - Key not found: ***' in log
+    assert MAIL_KEY not in log
     # Opakované odeslání z appky po selhání e-mail zkusí znovu - jednou.
     brevo.mode = 'ok'
     res = send(client, order_body())
@@ -461,3 +471,87 @@ def test_cas_v_emailu_je_prazsky_zimni_i_letni():
     assert ba._format_order_date('2026-03-29T00:59:00Z') == '29. 3. 2026 01:59'
     assert ba._format_order_date('2026-03-29T01:00:00Z') == '29. 3. 2026 03:00'
     assert ba._format_order_date(datetime(2026, 10, 25, 0, 30, tzinfo=timezone.utc)) == '25. 10. 2026 02:30'
+
+
+# ── text chyby Brevo v logu: zkrácený, bez klíče a hlaviček ─────────────
+
+HDR_SECRET = 'HLAVICKA-TAJNA-HODNOTA-42'
+
+
+def _fail_log(client, brevo, capsys, status, raw, headers=None):
+    brevo.mode = 'custom'
+    brevo.custom = (status, raw, {'Content-Type': 'application/json', 'X-Debug': HDR_SECRET,
+                                  **(headers or {})})
+    res = send(client, order_body())
+    assert res.get_json()['email_sent'] is False
+    assert MAIL_KEY not in res.get_data(as_text=True)
+    log = capsys.readouterr().out
+    line = next(l for l in log.splitlines() if 'selhal: HTTP' in l)
+    return log, line
+
+
+def _detail(line):
+    return line.split(' - ', 1)[1] if ' - ' in line else ''
+
+
+def test_brevo_dlouhy_text_chyby_max_300_znaku_klic_vymazan_i_na_hranici(client, db, brevo, capsys):
+    # klíč začíná na pozici 290 - po zkrácení na 300 by z něj jinak zbyl kus
+    msg = 'x' * 290 + MAIL_KEY + ' ' + 'y' * 700
+    log, line = _fail_log(client, brevo, capsys, 400,
+                          json.dumps({'code': 'invalid_parameter', 'message': msg}).encode())
+    detail = _detail(line)
+    assert len(detail) <= 300
+    assert detail.startswith('x' * 290 + '***')
+    assert MAIL_KEY not in log and MAIL_KEY[:12] not in log
+
+
+def test_brevo_text_chyby_bez_json_klic_ani_hlavicky_v_logu_nejsou(client, db, brevo, capsys):
+    raw = (f'<html>Bad gateway\r\napi-key: {MAIL_KEY}\nX-Debug: {HDR_SECRET}</html>').encode()
+    log, line = _fail_log(client, brevo, capsys, 502, raw, {'Content-Type': 'text/html'})
+    assert 'HTTP 502 - <html>Bad gateway api-key: ***' in line
+    assert MAIL_KEY not in log
+    # hlavičky odpovědi ani požadavku se nelogují (X-Debug je jen v hlavičce
+    # této odpovědi + v těle; z těla je vidět, z hlavičky by byl 2×)
+    assert log.count(HDR_SECRET) == 1
+    assert '\r' not in line  # konce řádků z odpovědi nerozbijí log
+
+
+def test_brevo_hlavicky_odpovedi_ani_pozadavku_se_nelogují(client, db, brevo, capsys):
+    log, line = _fail_log(client, brevo, capsys, 400,
+                          json.dumps({'code': 'bad', 'message': 'Neplatný odesílatel'}).encode())
+    assert line.endswith('HTTP 400 bad - Neplatný odesílatel')
+    assert HDR_SECRET not in log           # hlavička odpovědi
+    assert MAIL_KEY not in log             # hlavička požadavku api-key
+    assert 'api-key' not in log.lower() and 'content-type' not in log.lower()
+
+
+def test_brevo_jiny_klic_ve_tvaru_xkeysib_se_take_vymaze(client, db, brevo, capsys):
+    other = 'xkeysib-JINY-KLIC-abcdef0123456789'
+    log, line = _fail_log(client, brevo, capsys, 401,
+                          json.dumps({'code': 'unauthorized', 'message': 'Key not found: ' + other}).encode())
+    assert line.endswith('Key not found: ***')
+    assert other not in log
+
+
+def test_brevo_prazdne_telo_jen_kod(client, db, brevo, capsys):
+    log, line = _fail_log(client, brevo, capsys, 503, b'')
+    assert line.endswith('selhal: HTTP 503')
+
+
+# ── /api/health: číslo nasazeného commitu ───────────────────────────────
+
+def test_health_vraci_prvnich_7_znaku_commitu(client, monkeypatch):
+    monkeypatch.setenv('RENDER_GIT_COMMIT', 'a4493b4f0c1d2e3f4a5b6c7d8e9f001122334455')
+    data = client.get('/api/health').get_json()
+    assert set(data) == {'status', 'timestamp', 'commit'}
+    assert data['commit'] == 'a4493b4' and data['status'] == 'ok'
+
+
+def test_health_bez_promenne_commit_none(client, monkeypatch):
+    monkeypatch.delenv('RENDER_GIT_COMMIT', raising=False)
+    assert client.get('/api/health').get_json()['commit'] is None
+
+
+def test_health_commit_jen_hex_znaky(client, monkeypatch):
+    monkeypatch.setenv('RENDER_GIT_COMMIT', '<script>a4493b4f0c1d</script>')
+    assert client.get('/api/health').get_json()['commit'] == 'ca4493b'
