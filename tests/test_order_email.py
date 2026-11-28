@@ -180,6 +180,9 @@ class FakeCursor:
                                   email_message_id=mid)
         elif sql.startswith("UPDATE orders SET email_status = 'failed' WHERE id = %s"):
             db.orders[params[0]]['email_status'] = 'failed'
+        elif sql.startswith('DELETE FROM orders WHERE id = %s RETURNING id, store_name'):
+            o = db.orders.pop(params[0], None)
+            self.result = {'id': o['id'], 'store_name': o['store_name']} if o else None
         elif sql.startswith('SELECT * FROM orders ORDER BY date DESC'):
             self.rows = [dict(o) for o in db.orders.values()]
         else:
@@ -555,3 +558,26 @@ def test_health_bez_promenne_commit_none(client, monkeypatch):
 def test_health_commit_jen_hex_znaky(client, monkeypatch):
     monkeypatch.setenv('RENDER_GIT_COMMIT', '<script>a4493b4f0c1d</script>')
     assert client.get('/api/health').get_json()['commit'] == 'ca4493b'
+
+
+# ── admin: smazání jedné objednávky ─────────────────────────────────────
+
+def test_admin_smazani_objednavky_jen_s_admin_klicem(client, db, brevo):
+    send(client, order_body(order_id=1795770101075))
+    send(client, order_body(order_id=1795770101076))
+    assert client.delete('/api/orders/1795770101075').status_code == 401
+    assert client.delete('/api/orders/1795770101075', headers=STORE_AUTH).status_code == 401
+    assert set(db.orders) == {'1795770101075', '1795770101076'}
+    res = client.delete('/api/orders/1795770101075', headers=ADMIN_AUTH)
+    assert res.status_code == 200
+    data = res.get_json()
+    assert data['success'] is True and data['id'] == '1795770101075'
+    assert data['storeName'].endswith(NAME)
+    assert set(db.orders) == {'1795770101076'}  # druhá objednávka zůstala
+
+
+def test_admin_smazani_neexistujici_objednavky_404(client, db, brevo):
+    send(client, order_body())
+    res = client.delete('/api/orders/999', headers=ADMIN_AUTH)
+    assert res.status_code == 404
+    assert set(db.orders) == {'1795770101075'}

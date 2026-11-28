@@ -1123,6 +1123,28 @@ def admin_test_email():
         return internal_error('admin/test-email')
 
 
+@app.route('/api/orders/<order_id>', methods=['DELETE'])
+@require_admin_key
+def delete_order(order_id):
+    """Smaže JEDNU objednávku podle id (např. testovací) - jen admin.
+    404, když neexistuje; v odpovědi jen id a název prodejny."""
+    try:
+        conn = get_db()
+        try:
+            cur = conn.cursor()
+            cur.execute('DELETE FROM orders WHERE id = %s RETURNING id, store_name', (str(order_id),))
+            row = cur.fetchone()
+            conn.commit()
+            cur.close()
+        finally:
+            conn.close()
+        if not row:
+            return jsonify({'error': 'Objednávka nenalezena'}), 404
+        return jsonify({'success': True, 'id': row['id'], 'storeName': row['store_name']}), 200
+    except Exception:
+        return internal_error('orders/delete')
+
+
 @app.route('/api/orders', methods=['GET'])
 @require_admin_key
 def get_orders():
